@@ -1,53 +1,133 @@
+# Replace .github/workflows/main.yml on the main branch. Start it manually.
+# GitHub mode makes at most three sequential attempts. GetMac requires its GitHub App.
 name: Build Mullvad Browser IPA
-
-on:
+run-name: Mullvad IPA · ${{ inputs.provider }}
+'on':
   workflow_dispatch:
+    inputs:
+      provider:
+        description: GitHub for automatic retries, GetMac if connected, or one specific GitHub Mac
+        type: choice
+        default: GitHub
+        required: true
+        options:
+          - GitHub
+          - GetMac
+          - macos-15-intel
+          - macos-15
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  build:
-    runs-on: macos-15-intel
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+  github-retries:
+    if: ${{ inputs.provider == 'GitHub' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    concurrency:
+      group: mullvad-ipa-controller
+      cancel-in-progress: false
+    permissions:
+      actions: write
+    steps:
+      - name: Request a Mac and stop retrying as soon as a build runs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The controller does not check out code or use any third-party action.
+          api() { gh api -H 'X-GitHub-Api-Version: 2026-03-10' "$@"; }
+          report() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; }
+          base="repos/$GITHUB_REPOSITORY/actions"
+          file="${GITHUB_WORKFLOW_REF%@*}"
+          target="$base/workflows/${file##*/}"
+          attempt=0
+          for machine in macos-15-intel macos-15 macos-15-intel; do
+            attempt=$((attempt+1))
+            # Each child uses a specific machine label, so it cannot start a controller.
+            payload=$(jq -cn --arg m "$machine" '{ref:"main",inputs:{provider:$m}}')
+            response=$(api --method POST "$target/dispatches" --input - <<<"$payload")
+            id=$(jq -er '.workflow_run_id | numbers' <<<"$response")
+            link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+            report "Attempt $attempt of 3 on $machine — [open build]($link)."
+            while true; do
+              sleep 30
+              run=$(api "$base/runs/$id")
+              if [[ $(jq -r .status <<<"$run") == completed ]]; then break; fi
+            done
+            result=$(jq -r .conclusion <<<"$run")
+            if [[ "$result" == success ]]; then
+              report "Build succeeded. [Download MullvadBrowser.ipa under Artifacts]($link)."
+              exit 0
+            fi
+            if [[ "$result" != failure ]]; then
+              report "Stopped after $result. No further requests."
+              exit 1
+            fi
+            jobs=$(api "$base/runs/$id/jobs")
+            # Only repeat a failed run with a single unassigned, zero-step Mac job.
+            if ! jq -e --arg m "$machine" '
+              [.jobs[] | select(.name == "build")] |
+              length == 1 and
+              (.[0] | any(.labels[]; . == $m) and
+                (.conclusion == "cancelled" or .conclusion == "failure") and
+                (.runner_id // 0) == 0 and ((.steps // []) | length) == 0)
+            ' <<<"$jobs" >/dev/null; then
+              report "This failure does not match an unassigned Mac. [Check the logs]($link)."
+              exit 1
+            fi
+            report "No Mac was assigned on attempt $attempt."
+            if (( attempt < 3 )); then sleep $((120 * attempt)); fi
+          done
+          report "All three requests ended without a Mac. Stopped."
+          exit 1
 
+  build:
+    if: ${{ github.ref == 'refs/heads/main' && (inputs.provider == 'GetMac' || inputs.provider == 'macos-15-intel' || inputs.provider == 'macos-15') }}
+    runs-on: ${{ inputs.provider == 'GetMac' && 'getmac-sequoia' || inputs.provider }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-
-      - name: Install dependencies
+      - name: Prepare the iOS workspace
+        shell: bash
         run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_16.4.app/Contents/Developer ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          pod --version
           sed -i.bak 's|https://github.com/CocoaPods/Specs.git|https://cdn.cocoapods.org/|' Podfile
           pod install
-
-      - name: Configure application
-        run: |
-          sed -i.bak "/^PRODUCT_BUNDLE_IDENTIFIER.*Release/s/=.*/= org.example.mullvadbrowser.r${GITHUB_REPOSITORY_ID}/" Config.xcconfig
+          bundle="org.example.mullvadbrowser.r${GITHUB_REPOSITORY_ID}"
+          sed -i.bak "s|^PRODUCT_BUNDLE_IDENTIFIER\[config=Release\].*|PRODUCT_BUNDLE_IDENTIFIER[config=Release] = $bundle|" Config.xcconfig
+          grep -Fxq "PRODUCT_BUNDLE_IDENTIFIER[config=Release] = $bundle" Config.xcconfig
           chmod +x build-util/update-blocklist.sh
-
-      - name: Build unsigned application
+      - name: Compile for iPhone and package the unsigned IPA
+        shell: bash
         run: |
-          xcodebuild \
-            -workspace MullvadBrowser.xcworkspace \
-            -scheme MullvadBrowser \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build
-
-      - name: Package IPA
-        run: |
-          mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/MullvadBrowser.app Payload/
+          set -euo pipefail
+          out="$RUNNER_TEMP/MullvadBuild"
+          xcodebuild -workspace MullvadBrowser.xcworkspace \
+            -scheme MullvadBrowser -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$out" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          app="$out/Build/Products/Release-iphoneos/MullvadBrowser.app"
+          test -s "$app/MullvadBrowser"
+          test -s "$app/Info.plist"
+          mkdir -p Payload
+          cp -R "$app" Payload/
           zip -qry MullvadBrowser.ipa Payload
-
+          unzip -tq MullvadBrowser.ipa
       - uses: actions/upload-artifact@v7
         with:
           path: MullvadBrowser.ipa
           archive: false
           if-no-files-found: error
+          retention-days: 3
