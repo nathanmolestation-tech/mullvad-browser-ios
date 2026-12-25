@@ -1,4 +1,6 @@
-# Replace .github/workflows/main.yml on the main branch. Start it manually.
+# Paste into .github/workflows/main.yml on main. Start a new run after committing.
+# GetMac = Sequoia. The alternative getmac-tahoe-rc also includes Xcode 16.4.
+# Only the chosen provider runs, with no automatic switch between providers.
 # GitHub mode makes at most three sequential attempts. GetMac requires its GitHub App.
 name: Build Mullvad Browser IPA
 run-name: Mullvad IPA · ${{ inputs.provider }}
@@ -6,13 +8,14 @@ run-name: Mullvad IPA · ${{ inputs.provider }}
   workflow_dispatch:
     inputs:
       provider:
-        description: GitHub for automatic retries, GetMac if connected, or one specific GitHub Mac
+        description: GitHub with retries, GetMac (Sequoia), getmac-tahoe-rc, or a specific GitHub Mac
         type: choice
         default: GitHub
         required: true
         options:
           - GitHub
           - GetMac
+          - getmac-tahoe-rc
           - macos-15-intel
           - macos-15
 
@@ -83,7 +86,7 @@ jobs:
           exit 1
 
   build:
-    if: ${{ github.ref == 'refs/heads/main' && (inputs.provider == 'GetMac' || inputs.provider == 'macos-15-intel' || inputs.provider == 'macos-15') }}
+    if: ${{ github.ref == 'refs/heads/main' && (inputs.provider == 'GetMac' || inputs.provider == 'getmac-tahoe-rc' || inputs.provider == 'macos-15-intel' || inputs.provider == 'macos-15') }}
     runs-on: ${{ inputs.provider == 'GetMac' && 'getmac-sequoia' || inputs.provider }}
     timeout-minutes: 35
     permissions:
@@ -96,14 +99,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -d /Applications/Xcode_16.4.app/Contents/Developer ]]; then
-            export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          fi
+          for xcode in /Applications/Xcode_16.4.app /Applications/Xcode_16.4.0.app; do
+            if [[ -d "$xcode/Contents/Developer" ]]; then
+              export DEVELOPER_DIR="$xcode/Contents/Developer"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              break
+            fi
+          done
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           pod --version
           sed -i.bak 's|https://github.com/CocoaPods/Specs.git|https://cdn.cocoapods.org/|' Podfile
-          pod install
+          pod install --repo-update
+          test -f MullvadBrowser.xcworkspace/contents.xcworkspacedata
           bundle="org.example.mullvadbrowser.r${GITHUB_REPOSITORY_ID}"
           sed -i.bak "s|^PRODUCT_BUNDLE_IDENTIFIER\[config=Release\].*|PRODUCT_BUNDLE_IDENTIFIER[config=Release] = $bundle|" Config.xcconfig
           grep -Fxq "PRODUCT_BUNDLE_IDENTIFIER[config=Release] = $bundle" Config.xcconfig
@@ -121,6 +129,13 @@ jobs:
           app="$out/Build/Products/Release-iphoneos/MullvadBrowser.app"
           test -s "$app/MullvadBrowser"
           test -s "$app/Info.plist"
+          plutil -lint "$app/Info.plist"
+          test -x "$app/MullvadBrowser"
+          test -s "$app/light-onlydomains.txt"
+          if grep -q '^404: Not Found' "$app/light-onlydomains.txt"; then
+            echo "::error::The blocklist download returned a 404."
+            exit 1
+          fi
           mkdir -p Payload
           cp -R "$app" Payload/
           zip -qry MullvadBrowser.ipa Payload
@@ -130,4 +145,4 @@ jobs:
           path: MullvadBrowser.ipa
           archive: false
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 90
